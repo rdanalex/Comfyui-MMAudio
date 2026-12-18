@@ -300,9 +300,6 @@ class MMAudioAudioVAELoader:
                 "mode": (["44k", "16k"], {"default": "44k"}),
                 "precision": (["fp16", "fp32", "bf16"], {"default": "fp16"}),
             },
-            "optional": {
-                "bigvgan_16k_model": (model_files, {"tooltip": "Required for 16k mode; not used in 44k mode"}),
-            },
         }
 
     RETURN_TYPES = ("MMAUDIO_AUDIO_VAE",)
@@ -310,12 +307,15 @@ class MMAudioAudioVAELoader:
     FUNCTION = "loadmodel"
     CATEGORY = "MMAudio"
 
-    def loadmodel(self, vae_model, mode, precision, bigvgan_16k_model=None):
+    def loadmodel(self, vae_model, mode, precision):
         from .mmaudio.ext.mel_converter import MelConverter
         from .mmaudio.ext.bigvgan import BigVGAN
         device = mm.get_torch_device()
         offload_device = mm.unet_offload_device()
         dtype = {"fp16": torch.float16, "fp32": torch.float32, "bf16": torch.bfloat16}[precision]
+        # CPU FFT and several CPU kernels do not support fp16/bf16 reliably.
+        if device.type == "cpu":
+            dtype = torch.float32
         model_root = folder_paths.get_folder_paths("mmaudio")[0]
 
         if mode == "44k":
@@ -337,9 +337,17 @@ class MMAudioAudioVAELoader:
                 norm_fn=torch.log,
             )
         else:
-            if not bigvgan_16k_model:
-                raise ValueError("Select a 16k BigVGAN checkpoint when using 16k mode")
-            vocoder_path = folder_paths.get_full_path_or_raise("mmaudio", bigvgan_16k_model)
+            # 16k audio decoding needs a separate BigVGAN checkpoint. Discover it
+            # automatically so the loader keeps a single user-facing model input.
+            candidates = [
+                name for name in folder_paths.get_filename_list("mmaudio")
+                if "bigvgan" in os.path.basename(name).lower()
+                and "16" in os.path.basename(name).lower()
+            ]
+            if len(candidates) != 1:
+                details = "No matching 16k BigVGAN checkpoint found" if not candidates else f"Multiple matching 16k BigVGAN checkpoints found: {candidates}"
+                raise ValueError(f"{details}. 16k mode needs exactly one such checkpoint under ComfyUI/models/mmaudio; otherwise use 44k mode.")
+            vocoder_path = folder_paths.get_full_path_or_raise("mmaudio", candidates[0])
             vocoder = BigVGAN.from_pretrained(vocoder_path).eval()
             sample_rate = 16000
             mel_converter = MelConverter(
@@ -378,8 +386,11 @@ class MMAudioAudioVAEEncodeDecode:
         import torchaudio.functional as audio_functional
         vae, mel_converter, target_rate, device, offload_device = audio_vae
         vae.to(device)
-        mel_converter.to(device=device, dtype=next(vae.parameters()).dtype)
-        waveform = audio["waveform"].to(device=device, dtype=next(vae.parameters()).dtype)
+        vae_dtype = next(vae.parameters()).dtype
+        # Keep waveform/STFT in fp32: CPU MKL FFT rejects half precision, and
+        # fp32 preprocessing is more stable even when the VAE itself uses fp16.
+        mel_converter.to(device=device, dtype=torch.float32)
+        waveform = audio["waveform"].to(device=device, dtype=torch.float32)
         source_rate = int(audio["sample_rate"])
         if waveform.ndim != 3:
             raise ValueError(f"Expected ComfyUI AUDIO waveform shaped (batch, channels, samples), got {tuple(waveform.shape)}")
@@ -396,7 +407,7 @@ class MMAudioAudioVAEEncodeDecode:
             waveform = F.pad(waveform, (0, min_samples - waveform.shape[-1]))
         original_duration = audio["waveform"].shape[-1] / source_rate
         try:
-            mel = mel_converter(waveform)
+            mel = mel_converter(waveform).to(dtype=vae_dtype)
             posterior = vae.encode(mel)
             # Use the posterior mean: this is a deterministic VAE round-trip, not MMAudio sampling.
             decoded_mel = vae.decode(posterior.mode())
